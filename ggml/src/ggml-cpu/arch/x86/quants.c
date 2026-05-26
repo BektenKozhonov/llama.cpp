@@ -1433,6 +1433,77 @@ void ggml_vec_dot_tq2_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
+// u8 × s8 dot, accumulated into i32. VNNI in one instruction, otherwise maddubs+madd.
+static inline __m256i ggml_dot_u8s8_acc(__m256i acc, __m256i u, __m256i s) {
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+    return _mm256_dpbusd_epi32(acc, u, s);
+#else
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(u, s), ones16));
+#endif
+}
+
+void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(n % QK2_0 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+
+    const block_q2_0 * GGML_RESTRICT x = vx;
+    const block_q8_0 * GGML_RESTRICT y = vy;
+    const int nb = n / QK2_0;
+
+#if defined(__AVX2__)
+    const __m256i m3     = _mm256_set1_epi8(0x03);
+    const __m256i ones8  = _mm256_set1_epi8(1);
+    // replicate each of 8 packed bytes x4 (within its 128-bit lane)
+    const __m256i ctrl = _mm256_setr_epi8(0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,
+                                          0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3);
+    // per-position field selectors (byte p uses field p%4)
+    const __m256i M0 = _mm256_set1_epi32(0x000000FF);
+    const __m256i M1 = _mm256_set1_epi32(0x0000FF00);
+    const __m256i M2 = _mm256_set1_epi32(0x00FF0000);
+    const __m256i M3 = _mm256_set1_epi32((int)0xFF000000);
+
+    __m256 acc = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float d0 = GGML_CPU_FP16_TO_FP32(x[i].d);
+        for (int k = 0; k < 4; ++k) {                       // 4 q8_0 sub-blocks per q2_0 block
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*4 + k];
+            const float scale = d0 * GGML_CPU_FP16_TO_FP32(yb->d);
+
+            const __m128i src8 = _mm_loadl_epi64((const __m128i *)&x[i].qs[k*8]); // 8 packed bytes
+            const __m256i src  = MM256_SET_M128I(_mm_srli_si128(src8, 4), src8);  // lo: b0-3, hi: b4-7
+            const __m256i rep  = _mm256_shuffle_epi8(src, ctrl);
+
+            // decode 2-bit codes in interleaved (qy) order; &m3 strips cross-byte bits
+            const __m256i s0 = _mm256_and_si256(rep, m3);
+            const __m256i s1 = _mm256_and_si256(_mm256_srli_epi16(rep, 2), m3);
+            const __m256i s2 = _mm256_and_si256(_mm256_srli_epi16(rep, 4), m3);
+            const __m256i s3 = _mm256_and_si256(_mm256_srli_epi16(rep, 6), m3);
+            const __m256i codes = _mm256_or_si256(
+                _mm256_or_si256(_mm256_and_si256(s0, M0), _mm256_and_si256(s1, M1)),
+                _mm256_or_si256(_mm256_and_si256(s2, M2), _mm256_and_si256(s3, M3)));
+
+            const __m256i qy  = _mm256_loadu_si256((const __m256i *)yb->qs);
+            // sum (code-1)*qy  ==  sum code*qy  -  sum qy
+            const __m256i zero = _mm256_setzero_si256();
+            const __m256i scq = ggml_dot_u8s8_acc(zero, codes, qy);  // Σ code*qy
+            const __m256i sq  = ggml_dot_u8s8_acc(zero, ones8, qy);  // Σ qy
+            const __m256i sb  = _mm256_sub_epi32(scq, sq);
+
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sb), _mm256_set1_ps(scale), acc);
+        }
+    }
+    __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_add_ps(lo, _mm_movehl_ps(lo, lo));
+    lo = _mm_add_ss(lo, _mm_shuffle_ps(lo, lo, 1));
+    *s = _mm_cvtss_f32(lo);
+#else
+    ggml_vec_dot_q2_0_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     assert(nrc == 1);
     UNUSED(nrc);
